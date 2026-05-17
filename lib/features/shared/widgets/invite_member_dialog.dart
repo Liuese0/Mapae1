@@ -36,7 +36,8 @@ class _InviteMemberDialogState extends ConsumerState<InviteMemberDialog> {
 
   void _onSearchChanged(String query) {
     _debounce?.cancel();
-    if (query.trim().length < 2) {
+    final trimmed = query.trim();
+    if (!trimmed.contains('@')) {
       setState(() {
         _searchResults = [];
         _errorMessage = null;
@@ -44,8 +45,16 @@ class _InviteMemberDialogState extends ConsumerState<InviteMemberDialog> {
       return;
     }
     _debounce = Timer(const Duration(milliseconds: 400), () {
-      _searchUsers(query.trim());
+      _searchUsers(trimmed);
     });
+  }
+
+  bool _isCompleteEmail(String value) {
+    final atIndex = value.indexOf('@');
+    if (atIndex <= 0 || atIndex != value.lastIndexOf('@')) return false;
+    final domain = value.substring(atIndex + 1);
+    final dotIndex = domain.indexOf('.');
+    return dotIndex > 0 && dotIndex < domain.length - 1;
   }
 
   Future<void> _searchUsers(String query) async {
@@ -65,9 +74,9 @@ class _InviteMemberDialogState extends ConsumerState<InviteMemberDialog> {
           .where((u) => u.id != currentUserId && !memberIds.contains(u.id))
           .toList();
 
-      // 검색 결과는 있지만 필터링으로 제외된 경우 안내 메시지 표시
+      // 검색 결과는 있지만 필터링으로 제외된 경우, 입력이 완성된 이메일일 때만 안내 메시지 표시
       String? filterMessage;
-      if (results.isNotEmpty && filtered.isEmpty) {
+      if (results.isNotEmpty && filtered.isEmpty && _isCompleteEmail(query)) {
         final l10n = AppLocalizations.of(context);
         final hasCurrentUser = results.any((u) => u.id == currentUserId);
         final hasExistingMember = results.any((u) => memberIds.contains(u.id));
@@ -234,7 +243,8 @@ class _InviteMemberDialogState extends ConsumerState<InviteMemberDialog> {
   Widget _buildSearchResults(ThemeData theme) {
     final l10n = AppLocalizations.of(context);
 
-    if (_searchController.text.trim().length < 2) {
+    final trimmed = _searchController.text.trim();
+    if (!trimmed.contains('@')) {
       return const SizedBox.shrink();
     }
 
@@ -243,6 +253,9 @@ class _InviteMemberDialogState extends ConsumerState<InviteMemberDialog> {
     }
 
     if (_searchResults.isEmpty) {
+      if (!_isCompleteEmail(trimmed)) {
+        return const SizedBox.shrink();
+      }
       return Padding(
         padding: const EdgeInsets.symmetric(vertical: 16),
         child: Center(
