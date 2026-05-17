@@ -238,37 +238,149 @@ class _ScanCardSheetState extends ConsumerState<ScanCardSheet> {
         mobile: result.mobile,
       );
 
+      final newPhones = <String>{
+        if ((result.phone ?? '').isNotEmpty) result.phone!,
+        if ((result.mobile ?? '').isNotEmpty) result.mobile!,
+      };
+      final hasPhoneDuplicate = newPhones.isNotEmpty &&
+          duplicates.any((d) =>
+              (d.phone != null && newPhones.contains(d.phone)) ||
+              (d.mobile != null && newPhones.contains(d.mobile)));
+
       if (duplicates.isNotEmpty && mounted) {
         final proceed = await showDialog<bool>(
           context: context,
-          builder: (context) => AlertDialog(
-            title: Text(l10n.duplicateCard),
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(l10n.duplicateCardConfirm),
-                const SizedBox(height: 12),
-                ...duplicates.take(3).map((d) => Padding(
-                  padding: const EdgeInsets.only(bottom: 4),
-                  child: Text(
-                    '• ${d.name ?? ""} ${d.company != null ? "(${d.company})" : ""}',
-                    style: const TextStyle(fontSize: 13),
-                  ),
-                )),
-              ],
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(context, false),
-                child: Text(l10n.cancel),
+          builder: (ctx) {
+            final theme = Theme.of(ctx);
+            final colorScheme = theme.colorScheme;
+            return Dialog(
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(20),
               ),
-              TextButton(
-                onPressed: () => Navigator.pop(context, true),
-                child: Text(l10n.confirm),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(24, 24, 24, 16),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Center(
+                      child: Container(
+                        width: 64,
+                        height: 64,
+                        decoration: BoxDecoration(
+                          color: colorScheme.tertiaryContainer,
+                          shape: BoxShape.circle,
+                        ),
+                        child: Icon(
+                          Icons.copy_all_rounded,
+                          size: 32,
+                          color: colorScheme.onTertiaryContainer,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    Text(
+                      l10n.duplicateCard,
+                      textAlign: TextAlign.center,
+                      style: theme.textTheme.titleLarge?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      l10n.duplicateCardConfirm,
+                      textAlign: TextAlign.center,
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        color: colorScheme.onSurface.withValues(alpha: 0.7),
+                        height: 1.4,
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 10,
+                      ),
+                      decoration: BoxDecoration(
+                        color: colorScheme.surfaceContainerHighest,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          for (var i = 0; i < duplicates.take(3).length; i++) ...[
+                            if (i > 0) const SizedBox(height: 6),
+                            Row(
+                              children: [
+                                Container(
+                                  width: 28,
+                                  height: 28,
+                                  decoration: BoxDecoration(
+                                    color: colorScheme.primary
+                                        .withValues(alpha: 0.12),
+                                    shape: BoxShape.circle,
+                                  ),
+                                  child: Icon(
+                                    Icons.person_rounded,
+                                    size: 16,
+                                    color: colorScheme.primary,
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Text(
+                                    duplicates[i].company != null &&
+                                            duplicates[i].company!.isNotEmpty
+                                        ? '${duplicates[i].name ?? ''} (${duplicates[i].company})'
+                                        : (duplicates[i].name ?? ''),
+                                    style: theme.textTheme.bodyMedium?.copyWith(
+                                      fontWeight: FontWeight.w500,
+                                    ),
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 24),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: OutlinedButton(
+                            onPressed: () => Navigator.pop(ctx, false),
+                            style: OutlinedButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(vertical: 12),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                            ),
+                            child: Text(l10n.cancel),
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: FilledButton(
+                            onPressed: () => Navigator.pop(ctx, true),
+                            style: FilledButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(vertical: 12),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                            ),
+                            child: Text(l10n.confirm),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
               ),
-            ],
-          ),
+            );
+          },
         );
 
         if (proceed != true) {
@@ -310,7 +422,12 @@ class _ScanCardSheetState extends ConsumerState<ScanCardSheet> {
         final l10nCurrent = AppLocalizations.of(context);
         // 다이얼로그 + 스낵바를 sheet 가 살아있는 동안 먼저 처리해야 messenger /
         // dialog navigator 가 dispose 되지 않는다. pop 은 모든 후속 작업 후에.
-        await promptSaveToContacts(context, ref, savedCard);
+        await promptSaveToContacts(
+          context,
+          ref,
+          savedCard,
+          skipPrompt: hasPhoneDuplicate,
+        );
         if (!mounted) return;
 
         Navigator.of(context).pop();
