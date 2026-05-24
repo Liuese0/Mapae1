@@ -11,6 +11,7 @@ import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
@@ -56,6 +57,7 @@ class CallerOverlayService : Service() {
 
     private var windowManager: WindowManager? = null
     private var overlay: View? = null
+    private var screenWakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -163,6 +165,12 @@ class CallerOverlayService : Service() {
 
         removeOverlay()
 
+        // 화면이 꺼진 채 전화가 오는 경우(banner_top), 시스템 통화 UI 만으로는
+        // 일부 기기/상황(DnD, 절전)에서 화면이 깨지 않을 수 있어 직접 한 번 깨운다.
+        if (mode == "banner_top") {
+            acquireScreenWake()
+        }
+
         val view = if (mode == "detail") buildDetailView(info) else buildBannerView(info)
 
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -182,13 +190,23 @@ class CallerOverlayService : Service() {
         val verticalGravity = if (isDetail || isBannerTop) Gravity.TOP else Gravity.BOTTOM
         val yOffset = dp(24)
 
+        // FLAG_SHOW_WHEN_LOCKED : 잠금화면 위에도 오버레이가 보이도록 함.
+        //   Activity 윈도우에서는 deprecated 이지만 TYPE_APPLICATION_OVERLAY
+        //   윈도우에서는 여전히 정상 동작하는 표준 플래그다.
+        // FLAG_KEEP_SCREEN_ON : 사용자가 명함을 인지할 때까지 화면이 꺼지지 않도록 유지.
+        var windowFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_INSET_DECOR or
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
+        if (isDetail || isBannerTop) {
+            windowFlags = windowFlags or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+        }
+
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             height,
             type,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_INSET_DECOR,
+            windowFlags,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = verticalGravity or Gravity.CENTER_HORIZONTAL
@@ -205,11 +223,44 @@ class CallerOverlayService : Service() {
     }
 
     private fun removeOverlay() {
-        val v = overlay ?: return
+        val v = overlay
+        if (v != null) {
+            try {
+                windowManager?.removeView(v)
+            } catch (_: Exception) {}
+            overlay = null
+        }
+        releaseScreenWake()
+    }
+
+    // ─────────── 화면 깨우기 ───────────
+
+    @Suppress("DEPRECATION")
+    private fun acquireScreenWake() {
         try {
-            windowManager?.removeView(v)
-        } catch (_: Exception) {}
-        overlay = null
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            // SCREEN_BRIGHT_WAKE_LOCK 은 API 17+ 에서 deprecated 로 표기되지만,
+            // 수신 전화처럼 짧게 화면을 깨워야 하는 케이스는 여전히 유효한 패턴.
+            val wl = pm.newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+                        PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                        PowerManager.ON_AFTER_RELEASE,
+                "Mapae:OverlayScreen"
+            )
+            wl.setReferenceCounted(false)
+            wl.acquire(10_000L)
+            screenWakeLock = wl
+        } catch (t: Throwable) {
+            Log.e(TAG, "acquireScreenWake failed: $t")
+        }
+    }
+
+    private fun releaseScreenWake() {
+        val wl = screenWakeLock ?: return
+        try {
+            if (wl.isHeld) wl.release()
+        } catch (_: Throwable) {}
+        screenWakeLock = null
     }
 
     // ─────────── 작은 띠 (수신 중) ───────────
