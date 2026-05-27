@@ -13,6 +13,7 @@ import '../services/caller_id_service.dart';
 import '../services/auto_login_service.dart';
 import '../services/image_processing_service.dart';
 import '../services/document_scanner_service.dart';
+import '../services/mlkit_ocr_service.dart';
 import '../../features/shared/models/app_user.dart';
 import '../../features/shared/models/category.dart';
 import '../../features/shared/models/team_invitation.dart';
@@ -23,11 +24,18 @@ final supabaseServiceProvider = Provider<SupabaseService>((ref) {
   return SupabaseService();
 });
 
+final mlkitOcrServiceProvider = Provider<MlkitOcrService>((ref) {
+  final service = MlkitOcrService();
+  ref.onDispose(() => service.dispose());
+  return service;
+});
+
 final ocrServiceProvider = Provider<SmartOcrService>((ref) {
   return SmartOcrService(
     GeminiOcrService(),
     OcrService(),
     AzureOcrService(),
+    ref.read(mlkitOcrServiceProvider),
   );
 });
 

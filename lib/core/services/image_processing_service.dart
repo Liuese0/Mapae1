@@ -1,9 +1,57 @@
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
+import 'package:flutter/foundation.dart';
 import 'package:image/image.dart' as img;
 import 'package:opencv_dart/opencv_dart.dart' as cv;
 import 'package:path_provider/path_provider.dart';
+
+/// 이미지 품질 평가 결과 — 캡처 직후 OCR 전 의사 결정에 사용한다.
+class ImageQuality {
+  /// Laplacian variance. 값이 클수록 선명하다. 명함 기준 약 60 이상이면 OK.
+  final double blurScore;
+
+  /// 평균 luminance (0–255). 너무 어두우면 OCR 정확도 급락.
+  final double brightness;
+
+  /// luminance 표준편차. 너무 작으면 컨트라스트 부족(저조도/뿌연 사진).
+  final double contrast;
+
+  const ImageQuality({
+    required this.blurScore,
+    required this.brightness,
+    required this.contrast,
+  });
+
+  /// 명함 OCR 에 충분한 품질인지 보수적으로 판정.
+  /// (사용자가 결정할 수 있도록 임계치는 외부에서 override 가능.)
+  bool isAcceptable({
+    double minBlur = 60.0,
+    double minBrightness = 40.0,
+    double maxBrightness = 240.0,
+    double minContrast = 25.0,
+  }) {
+    return blurScore >= minBlur &&
+        brightness >= minBrightness &&
+        brightness <= maxBrightness &&
+        contrast >= minContrast;
+  }
+
+  /// 사용자 친화적 실패 사유 (모두 통과면 null).
+  String? failureReason() {
+    if (blurScore < 60) return '사진이 흔들렸거나 초점이 맞지 않습니다';
+    if (brightness < 40) return '너무 어둡습니다 — 더 밝은 곳에서 찍어주세요';
+    if (brightness > 240) return '너무 밝거나 빛 반사가 심합니다';
+    if (contrast < 25) return '대비가 부족합니다 — 명함을 다시 정렬해주세요';
+    return null;
+  }
+
+  @override
+  String toString() =>
+      'ImageQuality(blur=${blurScore.toStringAsFixed(1)}, '
+      'brightness=${brightness.toStringAsFixed(1)}, '
+      'contrast=${contrast.toStringAsFixed(1)})';
+}
 
 /// Service for advanced business card image processing using OpenCV native:
 /// - Perspective correction (flatten warped/tilted cards)
@@ -60,9 +108,10 @@ class ImageProcessingService {
 
   /// Pro-level enhancement pipeline for saved card images (vFlat Scan quality).
   /// Stages: shadow removal → white balance → CLAHE → sharpening → background cleanup.
+  /// Runs OpenCV work in a background isolate to keep UI smooth.
   Future<File> enhanceCardImagePro(File imageFile) async {
     final bytes = await imageFile.readAsBytes();
-    final resultBytes = _enhanceCardImageProImpl(bytes);
+    final resultBytes = await compute(_enhanceCardImageProImpl, bytes);
     return _writeTempFile(resultBytes, 'enhanced_pro');
   }
 
@@ -70,15 +119,24 @@ class ImageProcessingService {
   /// Stages: white balance → CLAHE → light sharpening.
   Future<File> enhanceCardImage(File imageFile) async {
     final bytes = await imageFile.readAsBytes();
-    final resultBytes = _enhanceCardImageImpl(bytes);
+    final resultBytes = await compute(_enhanceCardImageImpl, bytes);
     return _writeTempFile(resultBytes, 'enhanced');
+  }
+
+  /// OCR-tuned enhancement (faster than Pro, no color/edge cleanup).
+  /// Stages: shadow removal → CLAHE (stronger) → light denoise → sharpen.
+  /// Target 1800px, JPEG q92 — sweet spot for cloud OCR accuracy.
+  Future<File> enhanceForOcr(File imageFile) async {
+    final bytes = await imageFile.readAsBytes();
+    final resultBytes = await compute(_enhanceForOcrImpl, bytes);
+    return _writeTempFile(resultBytes, 'enhanced_ocr');
   }
 
   /// Deskew: detect dominant line angle via Hough Transform and rotate to correct tilt.
   /// Only corrects angles within ±15°. Returns original file if no correction needed.
   Future<File> deskew(File imageFile) async {
     final bytes = await imageFile.readAsBytes();
-    final resultBytes = _deskewImpl(bytes);
+    final resultBytes = await compute(_deskewImpl, bytes);
     if (resultBytes == null) return imageFile;
     return _writeTempFile(resultBytes, 'deskewed');
   }
@@ -86,8 +144,23 @@ class ImageProcessingService {
   /// Lightweight preprocessing for OCR: contrast stretching + resize.
   Future<File> preprocessForOcr(File imageFile) async {
     final bytes = await imageFile.readAsBytes();
-    final resultBytes = _preprocessForOcrImpl(bytes);
+    final resultBytes = await compute(_preprocessForOcrImpl, bytes);
     return _writeTempFile(resultBytes, 'ocr_preprocessed');
+  }
+
+  /// 캡처 이미지 품질 평가 (블러/밝기/대비). isolate 에서 실행.
+  Future<ImageQuality> assessQuality(File imageFile) async {
+    final bytes = await imageFile.readAsBytes();
+    return compute(_assessQualityImpl, bytes);
+  }
+
+  /// 자동 엣지 검출 + 원근 보정을 한 번에. 엣지 검출 실패 시 원본 그대로 반환.
+  /// 이미 정렬된 (Doc Scanner 출력) 이미지에도 안전하게 호출 가능.
+  Future<File> autoCropAndCorrect(File imageFile) async {
+    final bytes = await imageFile.readAsBytes();
+    final resultBytes = await compute(_autoCropAndCorrectImpl, bytes);
+    if (resultBytes == null) return imageFile;
+    return _writeTempFile(resultBytes, 'autocropped');
   }
 
   /// Detect edges from camera frame bytes (YUV420 or raw).
@@ -750,6 +823,190 @@ class ImageProcessingService {
     blurred.dispose();
 
     return sharpened;
+  }
+
+  /// OCR-tuned enhancement: shadow removal → strong CLAHE → mild denoise → sharpen.
+  /// 색 보정 / 배경 정리는 생략 (OCR 정확도에는 무의미).
+  static Uint8List _enhanceForOcrImpl(Uint8List imageBytes) {
+    var mat = cv.imdecode(imageBytes, cv.IMREAD_COLOR);
+    if (mat.isEmpty) throw Exception('이미지를 디코딩할 수 없습니다');
+
+    try {
+      // 1800px 타겟 — OCR 엔진은 1500–2000px 범위에서 최고 성능
+      const target = 1800;
+      final maxDim = math.max(mat.cols, mat.rows);
+      final minDim = math.min(mat.cols, mat.rows);
+      if (maxDim > target) {
+        final scale = target / maxDim;
+        final resized = cv.resize(
+          mat,
+          ((mat.cols * scale).round(), (mat.rows * scale).round()),
+          interpolation: cv.INTER_AREA,
+        );
+        mat.dispose();
+        mat = resized;
+      } else if (minDim < 900) {
+        // 너무 작은 이미지는 업스케일 — 작은 한글 글자의 stroke 보존
+        final scale = 900.0 / minDim;
+        final resized = cv.resize(
+          mat,
+          ((mat.cols * scale).round(), (mat.rows * scale).round()),
+          interpolation: cv.INTER_CUBIC,
+        );
+        mat.dispose();
+        mat = resized;
+      }
+
+      final avgLum = _computeAvgLuminance(mat);
+      final isDark = avgLum < 60;
+
+      // 가벼운 denoise (먼지/얼룩 제거) — 글자 stroke 손상 최소화 위해 median 1회만
+      final denoised = cv.medianBlur(mat, 3);
+      mat.dispose();
+      mat = denoised;
+
+      // 그림자 제거 — 어두운 명함은 스킵 (배경이 검정인 경우 잘못 정규화됨)
+      if (!isDark) {
+        final shadowRemoved = _removeShadows(mat);
+        mat.dispose();
+        mat = shadowRemoved;
+      }
+
+      // CLAHE — OCR 에서는 좀 더 공격적으로 (clipLimit 3.0)
+      final lab = cv.cvtColor(mat, cv.COLOR_BGR2Lab);
+      final channels = cv.split(lab);
+      lab.dispose();
+      if (channels.length >= 3) {
+        final clahe = cv.CLAHE.create(isDark ? 2.0 : 3.0, (8, 8));
+        final enhL = clahe.apply(channels[0]);
+        clahe.dispose();
+        channels[0].dispose();
+        final merged = cv.merge(cv.VecMat.fromList([enhL, channels[1], channels[2]]));
+        enhL.dispose();
+        channels[1].dispose();
+        channels[2].dispose();
+        final bgr = cv.cvtColor(merged, cv.COLOR_Lab2BGR);
+        merged.dispose();
+        mat.dispose();
+        mat = bgr;
+      } else {
+        for (final c in channels) {
+          c.dispose();
+        }
+      }
+
+      // unsharp mask — 작은 글자 edge 강화
+      final blurred = cv.gaussianBlur(mat, (0, 0), 1.5);
+      final sharpened = cv.addWeighted(mat, 1.6, blurred, -0.6, 0);
+      blurred.dispose();
+      mat.dispose();
+      mat = sharpened;
+
+      final (success, encoded) = cv.imencode(
+        '.jpg',
+        mat,
+        params: cv.VecI32.fromList([cv.IMWRITE_JPEG_QUALITY, 92]),
+      );
+      if (!success) throw Exception('이미지 인코딩 실패');
+      return encoded;
+    } finally {
+      mat.dispose();
+    }
+  }
+
+  /// 캡처 이미지 품질 평가: Laplacian variance + luminance mean/stddev.
+  /// 순수 Dart 구현 (image 패키지) — opencv_dart 의 ddepth/Scalar API
+  /// 시그니처 변동에 영향받지 않도록 격리. 800px 다운스케일 후 처리하므로 ~100ms.
+  static ImageQuality _assessQualityImpl(Uint8List imageBytes) {
+    final decoded = img.decodeImage(imageBytes);
+    if (decoded == null) {
+      return const ImageQuality(blurScore: 0, brightness: 0, contrast: 0);
+    }
+
+    // 평가용 다운스케일 (속도 + 픽셀 노이즈 평탄화)
+    const target = 800;
+    final maxDim = math.max(decoded.width, decoded.height);
+    final scaled = maxDim > target
+        ? img.copyResize(
+            decoded,
+            width: decoded.width > decoded.height
+                ? target
+                : (decoded.width * target / decoded.height).round(),
+            height: decoded.width > decoded.height
+                ? (decoded.height * target / decoded.width).round()
+                : target,
+          )
+        : decoded;
+
+    final gray = img.grayscale(scaled);
+    final w = gray.width;
+    final h = gray.height;
+
+    // 한 채널만 추출 (grayscale 이므로 R=G=B)
+    final lumBytes = gray.getBytes(order: img.ChannelOrder.red);
+    final n = lumBytes.length;
+    if (n == 0) {
+      return const ImageQuality(blurScore: 0, brightness: 0, contrast: 0);
+    }
+
+    // 1) 밝기 mean / 대비 stddev
+    double sum = 0;
+    double sumSq = 0;
+    for (int i = 0; i < n; i++) {
+      final v = lumBytes[i].toDouble();
+      sum += v;
+      sumSq += v * v;
+    }
+    final brightness = sum / n;
+    final lumVar = (sumSq / n) - (brightness * brightness);
+    final contrast = math.sqrt(lumVar < 0 ? 0 : lumVar);
+
+    // 2) Laplacian variance (블러 메트릭, Pech-Pacheco 1998).
+    //    3x3 cross kernel: lap = 4·c - l - r - u - d
+    if (w < 3 || h < 3) {
+      return ImageQuality(
+        blurScore: 0,
+        brightness: brightness,
+        contrast: contrast,
+      );
+    }
+    double lapSum = 0;
+    double lapSumSq = 0;
+    int lapN = 0;
+    for (int y = 1; y < h - 1; y++) {
+      final row = y * w;
+      for (int x = 1; x < w - 1; x++) {
+        final i = row + x;
+        final lap = 4.0 * lumBytes[i] -
+            lumBytes[i - 1] -
+            lumBytes[i + 1] -
+            lumBytes[i - w] -
+            lumBytes[i + w];
+        lapSum += lap;
+        lapSumSq += lap * lap;
+        lapN++;
+      }
+    }
+    final lapMean = lapSum / lapN;
+    final blurScore = (lapSumSq / lapN) - (lapMean * lapMean);
+
+    return ImageQuality(
+      blurScore: blurScore < 0 ? 0 : blurScore,
+      brightness: brightness,
+      contrast: contrast,
+    );
+  }
+
+  /// 엣지 검출 + 원근 보정을 한 단계로. 검출 실패 시 null 반환 (호출자가 원본 사용).
+  static Uint8List? _autoCropAndCorrectImpl(Uint8List imageBytes) {
+    final corners = _detectCardEdgesImpl(imageBytes);
+    if (corners == null) return null;
+
+    try {
+      return _perspectiveCorrectImpl(imageBytes, corners);
+    } catch (e) {
+      return null;
+    }
   }
 
   /// Clean edges and add white scan margin for clean "scanned" look.

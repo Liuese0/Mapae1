@@ -49,6 +49,7 @@ dependencies:
   # OCR
   http: ^1.2.0
   dio: ^5.4.0
+  google_mlkit_text_recognition: ^0.13.0
 
   # Gemini AI (Vision OCR)
   google_generative_ai: ^0.4.6
