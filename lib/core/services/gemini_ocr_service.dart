@@ -1,27 +1,29 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_image_compress/flutter_image_compress.dart';
-import 'package:google_generative_ai/google_generative_ai.dart';
 import 'package:path_provider/path_provider.dart';
 import '../constants/app_constants.dart';
 import 'ocr_service.dart';
 
-/// Business card OCR using Gemini 2.0 Flash Vision API.
+/// Business card OCR using the Gemini Vision REST API.
 /// Sends card image + optional Azure DI reference text
 /// to Gemini for text extraction and field parsing.
+///
+/// Calls REST directly (instead of the deprecated google_generative_ai
+/// package) so we can disable thinking (thinkingBudget: 0) and request
+/// JSON output — both significantly reduce latency and parse failures.
 class GeminiOcrService {
-  late final GenerativeModel _model;
+  static const _model = 'gemini-2.5-flash';
+  static const _endpoint =
+      'https://generativelanguage.googleapis.com/v1beta/models/$_model:generateContent';
 
-  GeminiOcrService() {
-    _model = GenerativeModel(
-      model: 'gemini-2.5-flash',
-      apiKey: AppConstants.geminiApiKey,
-      generationConfig: GenerationConfig(
-        temperature: 0.1,
-        maxOutputTokens: 1024,
-      ),
-    );
-  }
+  final Dio _dio = Dio(BaseOptions(
+    connectTimeout: const Duration(seconds: 5),
+    sendTimeout: const Duration(seconds: 15),
+    receiveTimeout: const Duration(seconds: 20),
+  ));
 
   static const _basePrompt = '''
 You are a world-class business card information extractor with 99.9% accuracy. Given an image of a business card, extract ALL contact information into structured JSON.
@@ -72,77 +74,147 @@ Card: "삼성전자" top, "김민수" large, "수석연구원 AI연구소", T.02
     return buf.toString();
   }
 
-  /// Compress image for Gemini upload (target ~4MB).
-  /// Preserves high quality for accurate text recognition.
-  Future<File> _compressImage(File imageFile) async {
+  /// Downscale/compress the card image for OCR upload.
+  /// 1600px / quality 85 keeps card text fully readable while cutting
+  /// multi-MB camera output to a few hundred KB — the same bytes are
+  /// shared by Azure DI and Gemini, so this directly cuts upload time.
+  Future<Uint8List> prepareImageBytes(File imageFile) async {
     final fileSize = await imageFile.length();
-    if (fileSize <= 4 * 1024 * 1024) return imageFile;
+    if (fileSize <= 300 * 1024) return imageFile.readAsBytes();
 
-    final tempDir = await getTemporaryDirectory();
-    final targetPath = '${tempDir.path}/gemini_${DateTime.now().millisecondsSinceEpoch}.jpg';
+    try {
+      final tempDir = await getTemporaryDirectory();
+      final targetPath =
+          '${tempDir.path}/ocr_${DateTime.now().millisecondsSinceEpoch}.jpg';
 
-    for (final quality in [92, 85, 75]) {
       final result = await FlutterImageCompress.compressAndGetFile(
         imageFile.absolute.path,
         targetPath,
-        quality: quality,
+        quality: 85,
         minWidth: 1600,
         minHeight: 1600,
       );
       if (result != null) {
-        final compressed = File(result.path);
-        if (await compressed.length() <= 4 * 1024 * 1024) return compressed;
+        return File(result.path).readAsBytes();
       }
+    } catch (e) {
+      debugPrint('[GeminiOCR] Compression failed, using original: $e');
     }
 
-    return imageFile; // fallback to original
+    return imageFile.readAsBytes(); // fallback to original
   }
 
   /// Max retry attempts for rate-limited (429) requests.
   static const _maxRetries = 3;
 
   /// Scan a business card image using Gemini Vision.
-  /// [referenceText] is optional ML Kit OCR text for cross-verification.
+  /// [referenceText] is optional reference OCR text for cross-verification.
   Future<OcrResult> scanBusinessCard(File imageFile, {String? referenceText, List<String>? templateFieldNames}) async {
+    final imageBytes = await prepareImageBytes(imageFile);
+    return scanBusinessCardBytes(
+      imageBytes,
+      referenceText: referenceText,
+      templateFieldNames: templateFieldNames,
+    );
+  }
+
+  /// Scan pre-compressed image bytes using Gemini Vision.
+  Future<OcrResult> scanBusinessCardBytes(Uint8List imageBytes, {String? referenceText, List<String>? templateFieldNames}) async {
     if (AppConstants.geminiApiKey.isEmpty) {
       throw Exception('Gemini API key not configured');
     }
 
-    // Compress for upload if too large (4MB target, high quality)
-    // Skip preprocessForOcr — Gemini Vision handles raw images well,
-    // and Dart image package re-encoding destroys text quality.
-    final compressed = await _compressImage(imageFile);
-    final imageBytes = await compressed.readAsBytes();
-
     final prompt = _buildPrompt(referenceText, templateFieldNames: templateFieldNames);
-
-    final content = Content.multi([
-      TextPart(prompt),
-      DataPart('image/jpeg', imageBytes),
-    ]);
 
     // Retry with exponential backoff on 429 (rate limit)
     for (var attempt = 0; attempt < _maxRetries; attempt++) {
       try {
-        final response = await _model.generateContent([content]);
-        final text = response.text;
-
-        if (text == null || text.trim().isEmpty) {
-          throw Exception('Gemini returned empty response');
-        }
-
+        final text = await _generateContent(prompt, imageBytes);
         return _parseResponse(text, templateFieldNames: templateFieldNames);
       } catch (e) {
-        final is429 = e.toString().contains('429') ||
-            e.toString().contains('Too Many Requests') ||
-            e.toString().contains('RESOURCE_EXHAUSTED');
-        if (!is429 || attempt == _maxRetries - 1) rethrow;
+        if (!_isRateLimited(e) || attempt == _maxRetries - 1) rethrow;
         // Exponential backoff: 2s, 4s
         await Future.delayed(Duration(seconds: 2 << attempt));
       }
     }
 
     throw Exception('Gemini request failed after $_maxRetries retries');
+  }
+
+  /// Call the Gemini generateContent REST endpoint and return response text.
+  Future<String> _generateContent(String prompt, Uint8List imageBytes) async {
+    final response = await _dio.post(
+      _endpoint,
+      options: Options(headers: {
+        'x-goog-api-key': AppConstants.geminiApiKey,
+        'Content-Type': 'application/json',
+      }),
+      data: {
+        'contents': [
+          {
+            'parts': [
+              {'text': prompt},
+              {
+                'inline_data': {
+                  'mime_type': 'image/jpeg',
+                  'data': base64Encode(imageBytes),
+                }
+              },
+            ],
+          },
+        ],
+        'generationConfig': {
+          'temperature': 0.1,
+          'maxOutputTokens': 2048,
+          'responseMimeType': 'application/json',
+          // Disable thinking — dynamic thinking adds seconds of latency
+          // and is unnecessary for structured extraction.
+          'thinkingConfig': {'thinkingBudget': 0},
+        },
+      },
+    );
+
+    final data = response.data as Map<String, dynamic>;
+
+    final blockReason =
+        (data['promptFeedback'] as Map?)?['blockReason'] as String?;
+    if (blockReason != null) {
+      throw Exception('Gemini blocked request: $blockReason');
+    }
+
+    final candidates = data['candidates'] as List?;
+    if (candidates == null || candidates.isEmpty) {
+      throw Exception('Gemini returned no candidates');
+    }
+
+    final candidate = candidates.first as Map<String, dynamic>;
+    final finishReason = candidate['finishReason'] as String?;
+    final parts = (candidate['content'] as Map?)?['parts'] as List?;
+    final text = parts
+            ?.map((p) => (p as Map)['text'] as String? ?? '')
+            .join() ??
+        '';
+
+    if (text.trim().isEmpty) {
+      throw Exception('Gemini returned empty response (finishReason=$finishReason)');
+    }
+    if (finishReason == 'MAX_TOKENS') {
+      throw Exception('Gemini response truncated (MAX_TOKENS)');
+    }
+
+    return text;
+  }
+
+  /// Whether the error is a rate-limit (429 / RESOURCE_EXHAUSTED) worth retrying.
+  bool _isRateLimited(Object e) {
+    if (e is! DioException) return false;
+    if (e.response?.statusCode == 429) return true;
+    final body = e.response?.data;
+    if (body is Map) {
+      final status = (body['error'] as Map?)?['status'];
+      if (status == 'RESOURCE_EXHAUSTED') return true;
+    }
+    return false;
   }
 
   /// Parse JSON response from Gemini into OcrResult.

@@ -46,12 +46,9 @@ dependencies:
   # OpenCV (native image processing for card scanning)
   opencv_dart: ^1.3.0
 
-  # OCR
+  # OCR (Gemini Vision OCR is called via REST with dio)
   http: ^1.2.0
   dio: ^5.4.0
-
-  # Gemini AI (Vision OCR)
-  google_generative_ai: ^0.4.6
 
   # Sharing
   share_plus: ^7.2.2

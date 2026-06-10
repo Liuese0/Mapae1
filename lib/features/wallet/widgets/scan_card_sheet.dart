@@ -154,16 +154,16 @@ class _ScanCardSheetState extends ConsumerState<ScanCardSheet> {
 
       await supabaseService.ensureUserProfile();
       final locale = ref.read(localeProvider).languageCode;
-      // Deskew: correct tilt using Hough Line detection
+      final sw = Stopwatch()..start();
+      // Deskew: correct tilt using Hough Line detection.
+      // Skip for document scanner images — ML Kit already returns
+      // a perspective-corrected crop.
       final imageProcessor = ref.read(imageProcessingServiceProvider);
-      File processedFile = await imageProcessor.deskew(imageFile);
+      final File processedFile = fromDocumentScanner
+          ? imageFile
+          : await imageProcessor.deskew(imageFile);
+      debugPrint('[Scan] Deskew done at ${sw.elapsedMilliseconds}ms');
 
-      // Compress image for upload (max ~1MB)
-      _updateStatus(l10n.processingCard);
-      final rawBytes = await processedFile.readAsBytes();
-      debugPrint('Image size before compress: ${rawBytes.length} bytes');
-      final imageBytes = await compute(_compressForUpload, rawBytes);
-      debugPrint('Image size after compress: ${imageBytes.length} bytes');
       final fileName = '${const Uuid().v4()}.jpg';
 
       // Prepare template custom field names
@@ -178,14 +178,25 @@ class _ScanCardSheetState extends ConsumerState<ScanCardSheet> {
         if (customFieldNames.isEmpty) customFieldNames = null;
       }
 
-      // Run upload and OCR in parallel for speed
+      // Run upload (incl. its compression) and OCR in parallel for speed
       _updateStatus(l10n.recognizingText);
 
+      final ocrFuture = ocrService.scanBusinessCard(
+        processedFile,
+        language: locale,
+        templateFieldNames: customFieldNames,
+      );
+
       Future<String> uploadFuture() async {
-        late String url;
+        // Compress image for upload (max ~1MB) off the OCR critical path
+        final rawBytes = await processedFile.readAsBytes();
+        debugPrint('Image size before compress: ${rawBytes.length} bytes');
+        final imageBytes = await compute(_compressForUpload, rawBytes);
+        debugPrint('Image size after compress: ${imageBytes.length} bytes');
         for (int attempt = 0; attempt < 3; attempt++) {
           try {
-            url = await supabaseService.uploadCardImage(fileName, imageBytes);
+            final url = await supabaseService.uploadCardImage(fileName, imageBytes);
+            debugPrint('[Scan] Upload done at ${sw.elapsedMilliseconds}ms');
             return url;
           } catch (e) {
             debugPrint('Upload attempt ${attempt + 1} failed: $e');
@@ -198,12 +209,9 @@ class _ScanCardSheetState extends ConsumerState<ScanCardSheet> {
 
       final results = await Future.wait([
         uploadFuture(),
-        ocrService.scanBusinessCard(
-          processedFile,
-          language: locale,
-          templateFieldNames: customFieldNames,
-        ),
+        ocrFuture,
       ]);
+      debugPrint('[Scan] OCR + upload done at ${sw.elapsedMilliseconds}ms');
 
       final imageUrl = results[0] as String;
       final result = results[1] as OcrResult;
