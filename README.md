@@ -1,16 +1,39 @@
-# mapae
+# Mapae
 
-A new Flutter project.
+Business card scanner & manager.
+명함 스캔·관리 앱.
 
-## Getting Started
+## Features
 
-This project is a starting point for a Flutter application.
+- 명함 촬영 → OCR로 이름·회사·연락처 자동 입력 (Azure DI → Gemini → OCR.space 폴백)
+- 명함첩: 카테고리, 태그, 검색, 엑셀 내보내기
+- 내 명함 링크 공유
+- 팀 공유, CRM 칸반
+- 수신 전화 시 명함 오버레이 (Android)
+- ko / en / zh
 
-A few resources to get you started if this is your first Flutter project:
+## Stack
 
-- [Lab: Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Cookbook: Useful Flutter samples](https://docs.flutter.dev/cookbook)
+Flutter · Riverpod · Supabase · ML Kit · OpenCV · Gemini
 
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+## Run
+
+```bash
+flutter pub get
+flutter run
+```
+
+`.env`
+
+```
+SUPABASE_URL=
+SUPABASE_ANON_KEY=
+GEMINI_API_KEY=
+AZURE_DI_ENDPOINT=
+AZURE_DI_KEY=
+OCR_API_KEY=
+GOOGLE_WEB_CLIENT_ID=
+GOOGLE_IOS_CLIENT_ID=
+```
+
+DB: `supabase/full_schema.sql`
